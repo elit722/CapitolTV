@@ -137,6 +137,15 @@ public final class ServerBridge {
             }
             return;
         }
+        if (t.equals("canon")) { // coup de canon (mort ou bouton de la régie) : entendu par tous les joueurs, où qu'ils soient
+            MinecraftServer s0 = server; if (s0 == null) return;
+            s0.execute(() -> {
+                var src = s0.getCommandSource().withSilent();
+                s0.getCommandManager().executeWithPrefix(src, "execute as @a at @s run playsound minecraft:entity.generic.explode master @s ~ ~10 ~ 3 0.5");
+                s0.getCommandManager().executeWithPrefix(src, "execute as @a at @s run playsound minecraft:entity.lightning_bolt.thunder master @s ~ ~20 ~ 0.6 0.55");
+            });
+            return;
+        }
         if (t.equals("recap")) { MinecraftServer s0 = server; if (s0 != null) s0.execute(() -> onRecap(s0, m)); return; }
         if (t.equals("sky")) { MinecraftServer s0 = server;
             // l'hymne est servi par le site : on donne aux joueurs l'adresse complète

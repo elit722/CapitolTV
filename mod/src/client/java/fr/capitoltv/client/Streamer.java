@@ -393,8 +393,11 @@ public final class Streamer {
     private static long reportedAt;
     private static void watchImpact(int fps) {
         boolean atFloor = step >= STEPS.length - 1;
-        if (baseFps > 25 && fps < Math.min(45, baseFps * (atFloor ? 0.75 : 0.5))) badSec++; else badSec = Math.max(0, badSec - 2);
-        if (badSec < 30 || System.currentTimeMillis() - reportedAt < 5 * 60000) return;
+        // on ne prévient la régie que d'un vrai lag qui dure : moins de 25 i/s (30 i/s reste jouable), 45 secondes D'AFFILÉE
+        // (une seule seconde correcte remet le compte à zéro) et jamais pendant qu'un écran (inventaire, menu K…) est ouvert
+        if (MinecraftClient.getInstance().currentScreen != null) return;
+        if (atFloor && baseFps > 30 && fps < Math.min(25, baseFps * 0.5)) badSec++; else badSec = 0;
+        if (badSec < 45 || System.currentTimeMillis() - reportedAt < 10 * 60000) return;
         badSec = 0; reportedAt = System.currentTimeMillis();
         String key = key(); if (key == null || key.isBlank()) return;
         String body = String.format(java.util.Locale.ROOT, "{\"base\":%d,\"fps\":%d,\"h\":%d,\"step\":%d}", Math.round(baseFps), fps, curH, step);

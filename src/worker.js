@@ -876,6 +876,7 @@ export class Game extends DurableObject {
         this.mapCtl = { dx: Math.max(-5000, Math.min(5000, +v.dx || 0)), dz: Math.max(-5000, Math.min(5000, +v.dz || 0)), z: Math.max(.1, Math.min(20, +v.z || 1)) };
         if (isFinite(+v.yaw) && v.yaw !== null) this.mapCtl.yaw = Math.round(+v.yaw * 1000) / 1000;
         if (isFinite(+v.pitch) && v.pitch !== null) this.mapCtl.pitch = Math.max(.25, Math.min(1.45, +v.pitch));
+        if (v.nosync) this.mapCtl.nosync = true;
         this.broadcast({ t: "mapCtl", v: this.mapCtl });
         return reply(true);
       }
@@ -1255,7 +1256,9 @@ export class Game extends DurableObject {
     if (p.set && typeof p.set === "object") {
       for (const [k, v] of Object.entries(p.set)) if (SCALARS.includes(k)) b[k] = v;
       if (p.set.flash && typeof p.set.flash === "object") {
+        const prevF = b.flash && b.flash.id;
         b.flash = { ...p.set.flash, ts: now };
+        if (b.flash.k === "death" && b.flash.id !== prevF) this.sendServers({ t: "canon" }); // canon lancé à la main : en jeu tout de suite (la régie est immédiate)
         if (b.flash.k === "tribute" && b.skyHommage) {
           const list = (Array.isArray(b.flash.ids) ? b.flash.ids : []).map(id => b.tributes.find(t => t.id === id)).filter(Boolean).slice(0, 24).map(t => ({ name: t.name, d: t.district || 0, num: t.num || 0, mc: t.mc || "" }));
           const hy = normHymn(p.set.hymn || b.hymn);
@@ -2911,6 +2914,8 @@ export class Game extends DurableObject {
     const kn = ev.byTr ? ev.by : ev.by ? "l'arène" : "";
     b.events.push({ id: now.toString(36) + "a", k: "death", tid: t.id, ts: now, auto: true, text: `${t.name}${t.district ? " (D" + t.district + ")" : ""} est tombé${kn ? " face à " + kn : ""}${t.cause ? " — " + t.cause : ""} · ${place}e place` });
     b.flashQ = [...(b.flashQ || []), { id: now.toString(36) + "c", k: "death", tid: t.id, dur: 10, at: now + D }].slice(-20);
+    // en jeu, le canon tonne au moment de la mort ; les spectateurs l'entendent dans les POV avec le même différé que l'annonce
+    this.sendServers({ t: "canon" });
     if (!D) this.flushFlashQ(now);
     this.ctx.storage.put("board", b);
     this.broadcastBoard(); this.botTick(); this.scheduleAlarm();

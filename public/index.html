@@ -5103,19 +5103,35 @@ class DelayPlayer {
   static ct(mt) { return mt.replace(';codecs=', '; codecs="') + (mt.includes('codecs') ? '"' : ''); }
   initMse(mt) {
     if (this.ms || !mt) return;
-    this.ms = new MediaSource(); this.sbType = mt;
-    this.video.src = URL.createObjectURL(this.ms);
-    this.ms.addEventListener('sourceopen', () => {
-      try { this.sb = this.ms.addSourceBuffer(DelayPlayer.ct(mt)); this.sb.mode = 'sequence'; } catch (e) { this.sb = null; }
+    const ms = this.ms = new MediaSource(); this.sbType = mt; this.mseT = Date.now();
+    if (this.video.src) URL.revokeObjectURL(this.video.src);
+    this.video.src = URL.createObjectURL(ms);
+    ms.addEventListener('sourceopen', () => {
+      if (ms !== this.ms) return;
+      try { this.sb = ms.addSourceBuffer(DelayPlayer.ct(mt)); this.sb.mode = 'sequence'; }
+      catch (e) { this.sb = null; this.resetMse('type ' + mt); }
     }, { once: true });
+    if (!this.onVErr) { this.onVErr = () => this.resetMse('vidéo'); this.video.addEventListener('error', this.onVErr); }
+  }
+  /* lecteur bloqué (morceau illisible, format qui change…) : on repart d'un lecteur neuf au bon instant
+     (avant : un seul morceau abîmé laissait « Différé : chargement de l'image… » pour toujours) */
+  resetMse(why) {
+    if (this.dead || (this.lastReset && Date.now() - this.lastReset < 2500)) return;
+    this.lastReset = Date.now(); this.resets = (this.resets || 0) + 1;
+    console.warn('différé : lecteur relancé', this.src, why || '');
+    this.ms = null; this.sb = null; this.pos = null; this.appended = false; this.busy = false; this.stuckT = 0;
+    // le prochain tour recrée le lecteur avec le format du morceau à lire
+    this.mtNext = null;
   }
   async loop() {
     this.status();
     if (this.dead || this.busy || this.delay <= 0) return;
-    // lecture du différé partagé même sans flux en direct (source pas encore connectée)
-    if (!this.ms) { const r = this.pool().find(y => y.r); if (r) this.initMse(r.r.mt || 'video/webm;codecs=vp8'); }
-    if (!this.sb) return;
     const due = Date.now() - this.delay * 1000;
+    // lecteur à (re)créer : format du morceau à lire maintenant (le mien, ou celui du différé partagé)
+    if (!this.ms) { const x0 = this.pick(due) || this.pool().find(y => y.r); const mt = x0 ? (x0.s ? this.mt : x0.r ? x0.r.mt : this.mt) : this.mt; if (mt) this.initMse(mt || 'video/webm;codecs=vp8'); }
+    if (!this.sb) { if (this.ms && Date.now() - this.mseT > 6000) this.resetMse('ouverture'); return; }
+    // rien d'affiché alors que des images existent pour cet instant : on relance le lecteur
+    if (!this.appended && this.pool().some(y => y.t <= due && y.end > due)) { if (!this.stuckT) this.stuckT = Date.now(); else if (Date.now() - this.stuckT > 8000) { this.resetMse('bloqué'); return; } } else this.stuckT = 0;
     const x = this.pick(due);
     // morceaux du différé partagé à venir : on les télécharge un peu en avance
     for (const y of this.pool()) if (y.r && y.t > due && y.t < due + 4000) DVR.fetch(y.r);
@@ -5133,7 +5149,11 @@ class DelayPlayer {
       // on libère ce qui est déjà passé
       const b = this.sb.buffered;
       if (b.length && this.video.currentTime - b.start(0) > 40 && !this.sb.updating) await new Promise(res => { this.sb.addEventListener('updateend', res, { once: true }); this.sb.remove(b.start(0), this.video.currentTime - 20); });
-    } catch (e) { /* morceau illisible : on passe au suivant */ this.pos = x.end; }
+    } catch (e) {
+      /* morceau illisible : on passe au suivant ; si le lecteur est cassé, on le recrée */
+      this.pos = x.end;
+      if (!this.ms || this.ms.readyState !== 'open' || this.video.error) { this.busy = false; this.resetMse('ajout'); return; }
+    }
     this.busy = false;
     this.keepEdge();
   }
@@ -5911,7 +5931,7 @@ class Stage {
       if (!mc) { mc = document.createElement('canvas'); mc.className = 'gx-map'; mc.width = mc.height = 320; st.appendChild(mc); PROG.mapBind(mc); }
       const ui = PROG.mapUi(G.map, this);
       // qui peut la manipuler : le Direct pour lui seul, l'Antenne de la régie (et le 2e écran) pour tout le monde
-      mc._scope = this === PROG.main && S.page === 'direct' ? 'local' : (this === PROG.pgmStage || this.el.id === 's2Pg') && hasPerm('program') && !isLocked() ? 'global' : '';
+      mc._scope = this === PROG.main && S.page === 'direct' ? 'local' : (this === PROG.pgmStage || this === PROG.pvStage || this.el.id === 's2Pg' || this.el.id === 'pvStg') && hasPerm('program') && !isLocked() ? 'global' : '';
       mc._ui = ui;
       const iso3 = ui.iso && MINI3D.ok();
       mc.classList.toggle('big', ui.big); mc.classList.toggle('iso', ui.iso && !iso3 && !ui.big); mc.classList.toggle('iso3', !!iso3 && !ui.big); mc.classList.toggle('edit', !!mc._scope);
@@ -6230,11 +6250,13 @@ const PMIX = {
   }
 };
 const PROG = {
-  mapCtl: null, mapLoc: LS.get('ctv.mapLoc', null), hid: new Set(LS.get('ctv.directHide', [])),
+  mapCtl: null, mapLoc: LS.get('ctv.mapLoc', null), mapLocT: Date.now(), hid: new Set(LS.get('ctv.directHide', [])),
   /* ---------- mini-carte : déplacement / zoom (régie = pour tous, page Direct = juste pour cette page) ---------- */
+  // vue de la mini-carte : la régie (pour tous) ; le Direct peut avoir la sienne (absolue), sinon il suit la régie (si elle partage)
   mapView() {
-    const g = this.mapCtl || {}, l = S.page === 'direct' && this.mapLoc || {};
-    return { dx: (g.dx || 0) + (l.dx || 0), dz: (g.dz || 0) + (l.dz || 0), z: (g.z || 1) * (l.z || 1), yaw: l.yaw ?? g.yaw ?? -.785, pitch: l.pitch ?? g.pitch ?? .62 };
+    const D = { dx: 0, dz: 0, z: 1, yaw: -.785, pitch: .62 }, g = this.mapCtl || {}, G = { dx: +g.dx || 0, dz: +g.dz || 0, z: +g.z || 1, yaw: g.yaw ?? D.yaw, pitch: g.pitch ?? D.pitch };
+    if (S.page === 'direct') { if (this.mapLoc) { const l = this.mapLoc; return { dx: +l.dx || 0, dz: +l.dz || 0, z: +l.z || 1, yaw: l.yaw ?? D.yaw, pitch: l.pitch ?? D.pitch }; } return g.nosync ? D : G; }
+    return G;
   },
   /* taille réelle du canevas = taille affichée (net en grand comme en petit) */
   mapSize(mc) {
@@ -6243,6 +6265,13 @@ const PROG = {
     if (mc.width !== w || mc.height !== h) { mc.width = w; mc.height = h; if (mc._st) mc._st.dirty = true; }
   },
   mapBind(mc) {
+    if (!this.mapDoc) {
+      this.mapDoc = true;
+      const hit = e => { for (const c of $$('.gx-map.edit')) { if (c === e.target || !c._scope || c.offsetParent === null) continue; const r = c.getBoundingClientRect(); if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom) return c; } return null; };
+      document.addEventListener('pointerdown', e => { const c = hit(e); if (c && (e.shiftKey || (c._ui && c._ui.big))) { e.stopImmediatePropagation(); this.mapPtr(e, c); } }, true);
+      document.addEventListener('wheel', e => { const c = hit(e); if (c && e.shiftKey) { e.preventDefault(); e.stopImmediatePropagation(); this.mapNudge(c._scope === 'local', { z: (e.deltaY || e.deltaX) > 0 ? 1.15 : 1 / 1.15 }); } }, { capture: true, passive: false });
+      setInterval(() => this.mapIdle(), 15000);
+    }
     if (window.ResizeObserver) new ResizeObserver(() => { this.mapSize(mc); if (mc._st) this.drawMini(mc, mc._st.main); }).observe(mc);
     mc.addEventListener('pointerdown', e => this.mapPtr(e, mc));
     mc.addEventListener('wheel', e => { if (!mc._scope) return; e.preventDefault(); e.stopPropagation(); this.mapNudge(mc._scope === 'local', { z: e.deltaY > 0 ? 1.15 : 1 / 1.15 }); }, { passive: false });
@@ -6251,7 +6280,8 @@ const PROG = {
   },
   /* change la vue (local : cette page ; sinon : tous les spectateurs) */
   mapNudge(local, o) {
-    const cur = Object.assign({ dx: 0, dz: 0, z: 1 }, local ? this.mapLoc || {} : this.mapCtl || {});
+    const cur = local ? { ...(this.mapLoc || this.mapView()) } : { dx: 0, dz: 0, z: 1, ...(this.mapCtl || {}) };
+    if (local) this.mapTouched();
     if (o.home) { cur.dx = 0; cur.dz = 0; cur.z = 1; delete cur.yaw; delete cur.pitch; }
     if (o.dx) cur.dx += o.dx; if (o.dz) cur.dz += o.dz; if (o.z) cur.z = Math.max(.1, Math.min(20, cur.z * o.z));
     if (o.yaw) cur.yaw = (cur.yaw ?? this.mapView().yaw) + o.yaw;
@@ -6287,7 +6317,7 @@ const PROG = {
         mc._drag = false; mc.classList.remove('drag');
         const R = o => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, Math.round(v * 10) / 10])), bx = R(b);
         mc._ui = { ...ui, box: bx };
-        if (local) { this.mapLocUi = { ...(this.mapLocUi || {}), box: bx }; LS.set('ctv.mapUi', this.mapLocUi); }
+        if (local) { this.mapTouched(); this.mapLocUi = { ...(this.mapLocUi || {}), box: bx }; LS.set('ctv.mapUi', this.mapLocUi); }
         else { const g2 = this.gfx(); g2.map = { ...(g2.map || {}), box: bx }; this.sendGfx(g2, true); }
       };
     }
@@ -6303,7 +6333,7 @@ const PROG = {
   toggleMapUi(k, local) {
     const G = ((local ? this.main && this.main.pub : this.pub) || {}).gfx || {}, M = G.map || {};
     if (local) {
-      const cur = this.mapUi(M, this.main)[k]; this.mapLocUi = { ...(this.mapLocUi || {}), [k]: !cur }; LS.set('ctv.mapUi', this.mapLocUi);
+      this.mapTouched(); const cur = this.mapUi(M, this.main)[k]; this.mapLocUi = { ...(this.mapLocUi || {}), [k]: !cur }; LS.set('ctv.mapUi', this.mapLocUi);
       this.renderGfx(); toastInfo((k === 'big' ? 'Carte en grand' : 'Carte isométrique') + (cur ? ' : non' : ' : oui'), 'Sur cette page seulement');
     } else {
       const g2 = this.gfx(); g2.map = { ...(g2.map || {}), [k]: !(g2.map && g2.map[k]) }; this.sendGfx(g2);
@@ -6315,16 +6345,33 @@ const PROG = {
     const k = e.key, zin = k === 'PageUp' || k === '+' || k === 'Add', zout = k === 'PageDown' || k === '-' || k === 'Subtract';
     if (!(k.startsWith('Arrow') || zin || zout || k === 'Home')) return false;
     e.preventDefault();
-    const cur = local ? Object.assign({ dx: 0, dz: 0, z: 1 }, this.mapLoc || {}) : Object.assign({ dx: 0, dz: 0, z: 1 }, this.mapCtl || {});
-    const V = this.mapView(), span = 160 * V.z, stp = span * (e.shiftKey ? .5 : .18);
+    const V = this.mapView(), span = 160 * V.z, stp = span * (e.shiftKey ? .5 : .18), o = {};
     const yw = $$('.gx-map').some(c => c._ui && c._ui.iso) ? V.yaw : 0, fx = -Math.sin(yw), fz = -Math.cos(yw), rx = Math.cos(yw), rz = -Math.sin(yw);
-    if (k === 'ArrowLeft') { cur.dx -= rx * stp; cur.dz -= rz * stp; } if (k === 'ArrowRight') { cur.dx += rx * stp; cur.dz += rz * stp; }
-    if (k === 'ArrowUp') { cur.dx += fx * stp; cur.dz += fz * stp; } if (k === 'ArrowDown') { cur.dx -= fx * stp; cur.dz -= fz * stp; }
-    if (zin) cur.z = Math.max(.1, cur.z / 1.3); if (zout) cur.z = Math.min(20, cur.z * 1.3);
-    if (k === 'Home') { cur.dx = 0; cur.dz = 0; cur.z = 1; delete cur.yaw; delete cur.pitch; }
-    if (local) { this.mapLoc = cur.dx || cur.dz || cur.z !== 1 || cur.yaw != null || cur.pitch != null ? cur : null; LS.set('ctv.mapLoc', this.mapLoc); this.redrawMaps(); if (k === 'Home') toastInfo('Mini-carte recentrée', 'Sur cette page seulement'); }
-    else { this.mapCtl = cur; this.redrawMaps(); clearTimeout(this.mapT); this.mapT = setTimeout(() => NET.req({ t: 'mapCtl', v: this.mapCtl }).catch(er => toastInfo('Mini-carte', er.message, true)), 120); if (k === 'Home') toastInfo('Mini-carte recentrée', 'Pour tous les spectateurs'); }
+    if (k === 'ArrowLeft') { o.dx = -rx * stp; o.dz = -rz * stp; } if (k === 'ArrowRight') { o.dx = rx * stp; o.dz = rz * stp; }
+    if (k === 'ArrowUp') { o.dx = fx * stp; o.dz = fz * stp; } if (k === 'ArrowDown') { o.dx = -fx * stp; o.dz = -fz * stp; }
+    if (zin) o.z = 1 / 1.3; if (zout) o.z = 1.3; if (k === 'Home') o.home = true;
+    this.mapNudge(local, o);
+    if (k === 'Home') toastInfo('Mini-carte recentrée', local ? 'Sur cette page seulement' : 'Pour tous les spectateurs');
     return true;
+  },
+  /* Direct : Maj + R = remettre la mini-carte comme la régie ; 5 min sans y toucher = pareil (sauf réplication coupée en régie) */
+  mapResync(auto) {
+    if (!this.mapLoc && !Object.keys(this.mapLocUi || {}).length) { if (!auto) toastInfo('Mini-carte', 'Déjà comme la régie'); return; }
+    this.mapLoc = null; this.mapLocUi = {}; LS.set('ctv.mapLoc', null); LS.set('ctv.mapUi', {});
+    this.renderGfx(); this.redrawMaps();
+    toastInfo('Mini-carte comme la régie', auto ? '5 min sans y toucher' : (this.mapCtl && this.mapCtl.nosync ? 'La régie ne partage pas ses mouvements : vue par défaut' : ''));
+  },
+  mapTouched() { this.mapLocT = Date.now(); },
+  mapIdle() {
+    if (S.page !== 'direct' || !(this.mapLoc || Object.keys(this.mapLocUi || {}).length)) return;
+    if (this.mapCtl && this.mapCtl.nosync) return;
+    if (Date.now() - (this.mapLocT || 0) > 5 * 60e3) this.mapResync(true);
+  },
+  /* régie : Maj + R = partager ou non les mouvements de la carte avec le Direct */
+  mapSyncToggle() {
+    const cur = { dx: 0, dz: 0, z: 1, ...(this.mapCtl || {}) }; cur.nosync = !cur.nosync; this.mapCtl = cur;
+    NET.req({ t: 'mapCtl', v: cur }).then(() => toastInfo(cur.nosync ? 'Mouvements de la carte : gardés en régie' : 'Mouvements de la carte : copiés sur le Direct', cur.nosync ? 'Le Direct garde sa propre vue (Maj + R pour réactiver)' : 'Le Direct suit de nouveau la régie'), er => toastInfo('Mini-carte', er.message, true));
+    this.redrawMaps();
   },
   /* ---------- habillage masquable sur la page Direct (Maj ou Ctrl + touche), retenu par ce navigateur ---------- */
   HABS: [['a', 'alive', 'Compteur « en vie »'], ['b', 'lower', 'Bandeau du tribut'], ['d', 'break', 'Dernière minute'], ['s', 'poll', 'Sondage'], ['p', 'bets', 'Favoris des spectateurs'],
@@ -6335,6 +6382,7 @@ const PROG = {
     if (e.key === '?' || (e.shiftKey && e.code === 'Slash')) { e.preventDefault(); this.habHelp(); return true; }
     const L = letterOf(e);
     if (L === 'g' || L === 'v') { e.preventDefault(); this.toggleMapUi(L === 'g' ? 'big' : 'iso', true); return true; }
+    if (L === 'r') { e.preventDefault(); this.mapResync(false); return true; }
     const h = this.HABS.find(x => L === x[0]); if (!h) return false;
     e.preventDefault();
     const on = this.hid.has(h[1]); on ? this.hid.delete(h[1]) : this.hid.add(h[1]);
@@ -6350,6 +6398,8 @@ const PROG = {
         <tr><td><kbd>Début</kbd></td><td>Recentrer la mini-carte</td><td></td></tr>
         <tr><td><kbd>Maj</kbd> + <kbd>G</kbd></td><td>Mini-carte en grand / en petit</td><td></td></tr>
         <tr><td><kbd>Maj</kbd> + <kbd>V</kbd></td><td>Mini-carte isométrique / à plat</td><td></td></tr>
+        <tr><td><kbd>Maj</kbd> + glisser</td><td>Tourner la mini-carte (isométrique) ou la déplacer</td><td></td></tr>
+        <tr><td><kbd>Maj</kbd> + <kbd>R</kbd></td><td>Mini-carte remise comme la régie (automatique après 5 min sans y toucher)</td><td></td></tr>
         <tr><td><kbd>F</kbd></td><td>Plein écran</td><td></td></tr></tbody></table>
         <p class="note">Ctrl marche aussi à la place de Maj, sauf quand le navigateur garde la touche pour lui.</p></div>
       <div class="modal-f"><button class="btn primary" data-close>Compris</button></div>`);
@@ -6790,7 +6840,7 @@ const PROG = {
             <div class="sect rg-p"><h4>${ic('grid')} File de plans</h4><div id="rgQueue"></div></div>
             <div class="sect rg-p"><h4>⟲ Replay</h4><div id="rgReplay"></div></div>
             <div class="sect rg-p"><h4>${ic('mic')} Interphone caméras</h4><div id="rgTalk"></div></div>
-            <div class="sect rg-p"><h4>♪ Musique de fond</h4><div id="rgBgm"></div></div>
+            <div class="sect rg-p"><h4>♪ Musiques libres de droits</h4><div id="rgBgm"></div></div>
           </div>
           <div class="rg-row"><b style="font-size:11px;letter-spacing:.16em;color:var(--mute)">PLANS</b><div class="scn" id="rgScenes"></div>
             <button class="btn sm ghost" id="rgScr2" title="Ouvre une 2e fenêtre pour ton 2e écran : grands moniteurs Aperçu / Antenne, plans et multiview des POV. Clique une POV du multiview pour la mettre dans l'Aperçu.">${ic('side')}Double écran</button>
@@ -7149,33 +7199,35 @@ const PROG = {
   bgmDraft: null,
   renderBgm() {
     const box = $('#rgBgm'); if (!box || !this.ed) return;
-    const sc = this.scene(), scope = this.bgmScope || 'all';
-    const cur = scope === 'all' ? (this.ed.bgm || { ids: [], vol: 60 }) : ((sc && sc.bgm) || { ids: [], vol: 60 });
-    if (!this.bgmDraft || this.bgmDraft.scope !== scope + ':' + (sc && sc.id)) this.bgmDraft = { scope: scope + ':' + (sc && sc.id), ids: [...(cur.ids || [])], vol: cur.vol == null ? 60 : cur.vol };
-    const D = this.bgmDraft, q = (this.bgmQ || '').toLowerCase();
+    // recherche de musiques libres de droits → sélection → copie dans les Médias (on les lance ensuite depuis la liste Médias)
+    const D = this.bgmDraft || (this.bgmDraft = { web: [] }), q = (this.bgmQ || '').toLowerCase();
     const audios = this.media.filter(x => x.kind === 'audio'), hits = q ? audios.filter(x => x.name.toLowerCase().includes(q)).slice(0, 8) : [];
-    const playing = this.pub && this.pub.bgm;
-    box.innerHTML = `<div class="gx-row"><select class="mini-sel" id="bgScope"><option value="all" ${scope === 'all' ? 'selected' : ''}>Tous les plans</option><option value="scene" ${scope === 'scene' ? 'selected' : ''}>Ce plan : ${esc(sc ? sc.name : '')}</option></select>
-        <label style="display:flex;align-items:center;gap:6px;flex:0 0 130px"><span class="note">Vol.</span><input type="range" id="bgVol" min="0" max="100" step="5" value="${D.vol}" style="flex:1"></label></div>
-      <div class="gx-row"><input class="inp" id="bgQ" value="${esc(this.bgmQ || '')}" placeholder="Ambiance, genre ou titre (musiques libres de droits, ex. epic orchestral, suspense)" autocomplete="off"></div>
-      ${hits.length ? `<div class="bg-hits"><span class="note">Déjà dans tes médias</span>${hits.map(x => `<button class="btn xs ghost" data-bga="${esc(x.id)}">＋ ${esc(x.name)} <span class="note">${this.fmtDur(x.dur)}</span></button>`).join('')}</div>` : ''}
+    box.innerHTML = `<div class="gx-row"><input class="inp" id="bgQ" value="${esc(this.bgmQ || '')}" placeholder="Ambiance, genre ou titre (musiques libres de droits, ex. epic orchestral, suspense)" autocomplete="off"></div>
+      ${hits.length ? `<div class="bg-hits"><span class="note">Déjà dans tes médias</span>${hits.map(x => `<span class="note bg-have">✓ ${esc(x.name)} · ${this.fmtDur(x.dur)}</span>`).join('')}</div>` : ''}
       ${q.length >= 2 ? this.bgWebHtml() : ''}
-      <ol class="qlist">${D.ids.map((id, i) => { const md = this.mediaById(id); return `<li><span>${esc(md ? md.name : '?')}</span><span class="note">${md && md.dl === 1 ? 'copie ' + (md.dlp || 0) + ' %' : md && md.dl === 2 ? '<span style="color:var(--red-hi)" title="' + esc(md.dlErr || '') + '">copie ratée</span>' : md ? this.fmtDur(md.dur) : ''}</span><button class="btn sm ghost" data-bgx="${i}">${ic('x')}</button></li>`; }).join('')}</ol>
-      <div class="gx-row"><button class="btn sm primary" id="bgGo" ${D.ids.length ? '' : 'disabled'}>▶ ${scope === 'all' ? 'Lancer sur tous les plans' : 'Lancer sur ce plan'}</button><button class="btn sm ghost" id="bgStop">■ Arrêter</button></div>
-      <p class="note" style="margin:6px 0 0">${playing ? `En cours (${playing.scope === 'all' ? 'tous les plans' : 'ce plan'}) : ${esc(playing.tracks.map(t => t.name).join(' → '))}` : 'Aucune musique de fond à l\'antenne.'} La musique d'un plan remplace celle de tous les plans.</p>`;
-    const send = ids => NET.req({ t: 'progBgm', scope: scope === 'all' ? 'all' : sc.id, ids, vol: D.vol }).then(() => toastInfo(ids.length ? 'Musique lancée' : 'Musique arrêtée', ids.length ? (scope === 'all' ? '' : 'Seulement quand le plan « ' + (sc ? sc.name : '') + ' » est à l\'antenne. ') : ''), e => toastInfo('Musique', e.message, true));
-    box.oninput = e => { if (e.target.id === 'bgQ') { this.bgmQ = e.target.value; clearTimeout(this.bgWebT); this.bgWebT = setTimeout(() => this.bgWebSearch(), 650); this.renderBgm(); const i = $('#bgQ'); i.focus(); i.setSelectionRange(i.value.length, i.value.length); } if (e.target.id === 'bgVol') D.vol = +e.target.value; };
-    box.onchange = e => { if (e.target.id === 'bgScope') { this.bgmScope = e.target.value; this.bgmDraft = null; this.renderBgm(); } if (e.target.id === 'bgVol' && playing) send(D.ids); };
+      <ol class="qlist">${D.web.map((x, i) => `<li><span>${esc(x.title)}${x.creator ? ' — ' + esc(x.creator) : ''}</span><span class="note">${this.fmtDur(x.dur)}</span><button class="btn sm ghost" data-bgx="${i}">${ic('x')}</button></li>`).join('')}</ol>
+      <div class="gx-row"><button class="btn sm primary" id="bgGo" ${D.web.length ? '' : 'disabled'}>＋ Ajouter aux médias${D.web.length > 1 ? ' (' + D.web.length + ')' : ''}</button></div>
+      <p class="note" style="margin:6px 0 0">Les titres sont copiés dans la liste Médias : lance-les de là (son par-dessus l'antenne).</p>`;
+    box.oninput = e => { if (e.target.id === 'bgQ') { this.bgmQ = e.target.value; clearTimeout(this.bgWebT); this.bgWebT = setTimeout(() => this.bgWebSearch(), 650); this.renderBgm(); const i = $('#bgQ'); i.focus(); i.setSelectionRange(i.value.length, i.value.length); } };
+    box.onchange = null;
     box.onclick = e => {
-      const a = e.target.closest('[data-bga]'); if (a) { D.ids.push(a.dataset.bga); this.bgmQ = ''; this.renderBgm(); return; }
-      const sp = e.target.closest('[data-bsp]'); if (sp) { this.bgScPlay(+sp.dataset.bsp); return; }
-      const sa = e.target.closest('[data-bsa]'); if (sa) { this.bgScAdd(+sa.dataset.bsa, D); return; }
       const pl = e.target.closest('[data-bwp]'); if (pl) { this.bgWebPlay(+pl.dataset.bwp); return; }
       const ad = e.target.closest('[data-bwa]'); if (ad) { this.bgWebAdd(+ad.dataset.bwa, D); return; }
-      const x = e.target.closest('[data-bgx]'); if (x) { D.ids.splice(+x.dataset.bgx, 1); this.renderBgm(); return; }
-      if (e.target.closest('#bgGo')) send(D.ids);
-      if (e.target.closest('#bgStop')) { D.ids = []; send([]); this.renderBgm(); }
+      const x = e.target.closest('[data-bgx]'); if (x) { D.web.splice(+x.dataset.bgx, 1); this.renderBgm(); return; }
+      if (e.target.closest('#bgGo')) this.bgImport(D);
     };
+  },
+  /* copie des titres choisis dans les Médias */
+  bgImport(D) {
+    const list = D.web.splice(0); if (!list.length) return; this.renderBgm();
+    toastInfo('Téléchargement vers les Médias', list.length + ' titre' + (list.length > 1 ? 's' : '') + ' : ils apparaissent dans Médias dès la copie finie');
+    for (const x of list) fetch('/api/media/import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url: x.url, name: x.title + (x.creator ? ' — ' + x.creator : ''), dur: x.dur, credit: `« ${x.title} » de ${x.creator || 'auteur inconnu'} (${x.license})`, page: x.page }) })
+      .then(r => r.json().then(j => ({ ok: r.ok, j }))).then(({ ok, j }) => {
+        if (!ok) { toastInfo('Import impossible : ' + x.title, j.msg || '', true); return; }
+        if (!this.media.some(m => m.id === j.media.id)) this.media.push(j.media);
+        // durée exacte (la source ne la donne pas toujours)
+        const a = new Audio(); a.preload = 'metadata'; a.onloadedmetadata = () => { if (isFinite(a.duration) && a.duration > 0 && Math.abs(a.duration - (j.media.dur || 0)) > 1) fetch('/api/media/' + j.media.id, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dur: Math.round(a.duration) }) }); }; a.src = this.mediaURL(j.media.id);
+      }, () => toastInfo('Import impossible : ' + x.title, 'Réseau', true));
   },
   /* ---------- n'importe quelle musique : SoundCloud, lue en entier dans le site par le lecteur SoundCloud (sans pub) ---------- */
   bgScHtml() {
@@ -7267,7 +7319,7 @@ const PROG = {
     if (!W.list.length) return '';
     return `<div class="bg-web"><span class="note">Libres de droits (aucun risque pour la VOD)</span>${W.list.map((x, i) => `<div class="bw"><button class="btn xs ghost" data-bwp="${i}" title="Écouter ici">${this.bgPrevI === i ? '■' : '▶'}</button>
       <span class="bw-t"><b>${esc(x.title)}</b><small>${esc(x.creator || 'Auteur inconnu')} · ${esc(x.license)}${x.src ? ' · ' + esc(x.src) : ''}</small></span><span class="note">${this.fmtDur(x.dur)}</span>
-      <button class="btn xs" data-bwa="${i}" ${W.adding === i ? 'disabled' : ''}>${W.adding === i ? 'Import…' : '＋ Ajouter'}</button></div>`).join('')}</div>`;
+      <button class="btn xs ${(this.bgmDraft && this.bgmDraft.web || []).some(y => y.url === x.url) ? 'live' : ''}" data-bwa="${i}">${(this.bgmDraft && this.bgmDraft.web || []).some(y => y.url === x.url) ? '✓ Choisi' : '＋ Ajouter'}</button></div>`).join('')}</div>`;
   },
   bgWebSearch() {
     const q = (this.bgmQ || '').trim(); if (q.length < 2) return;
@@ -7286,17 +7338,9 @@ const PROG = {
     this.renderBgmKeep();
   },
   bgWebAdd(i, D) {
-    const W = this.bgWeb, x = W && W.list[i]; if (!x) return;
-    W.adding = i; this.renderBgmKeep();
-    fetch('/api/media/import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url: x.url, name: x.title + (x.creator ? ' — ' + x.creator : ''), dur: x.dur, credit: `« ${x.title} » de ${x.creator || 'auteur inconnu'} (${x.license})`, page: x.page }) })
-      .then(r => r.json().then(j => ({ ok: r.ok, j }))).then(({ ok, j }) => {
-        W.adding = -1;
-        if (!ok) { toastInfo('Import impossible', j.msg || '', true); this.renderBgmKeep(); return; }
-        if (!this.media.some(m => m.id === j.media.id)) this.media.push(j.media);
-        D.ids.push(j.media.id); toastInfo('Ajoutée à la playlist', x.title); this.renderBgmKeep();
-        // durée exacte (la source ne la donne pas toujours) : nécessaire pour enchaîner la playlist
-        const a = new Audio(); a.preload = 'metadata'; a.onloadedmetadata = () => { if (isFinite(a.duration) && a.duration > 0 && Math.abs(a.duration - (j.media.dur || 0)) > 1) fetch('/api/media/' + j.media.id, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dur: Math.round(a.duration) }) }); }; a.src = this.mediaURL(j.media.id);
-      }, () => { W.adding = -1; toastInfo('Import impossible', 'Réseau', true); this.renderBgmKeep(); });
+    const W = this.bgWeb, x = W && W.list[i]; if (!x || !D.web) return;
+    const k = D.web.findIndex(y => y.url === x.url); if (k >= 0) D.web.splice(k, 1); else D.web.push(x);
+    this.renderBgmKeep();
   },
   /* ---------- changer de POV (une ou toutes) ---------- */
   povOk(t) { return t && !isDead(t) && !this.povBlocked('t:' + t.id); },
@@ -7579,6 +7623,7 @@ const PROG = {
       if (k === 'ArrowLeft') it.x -= st; if (k === 'ArrowRight') it.x += st; if (k === 'ArrowUp') it.y -= st; if (k === 'ArrowDown') it.y += st;
       it.x = Math.round(it.x * 10) / 10; it.y = Math.round(it.y * 10) / 10; this.save(); return;
     }
+    if (e.shiftKey && !e.ctrlKey && letterOf(e) === 'r') { e.preventDefault(); this.mapSyncToggle(); return; }
     if (e.shiftKey && !e.ctrlKey && (letterOf(e) === 'g' || letterOf(e) === 'v')) { e.preventDefault(); this.toggleMapUi(letterOf(e) === 'g' ? 'big' : 'iso', false); return; }
     // flèches (sans source sélectionnée ni survolée), Pg↑/Pg↓, +/-, Début : mini-carte du Direct pour tous
     if (!it && !this.hover && this.mapKey(e, false)) return;
