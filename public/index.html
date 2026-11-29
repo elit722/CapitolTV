@@ -4969,7 +4969,7 @@ const DVR = {
     if (!this.rec || !this.tok || !/^[tc]:/.test(dp.src)) return;
     const set = this.regs.get(dp.src) || new Set();
     if (dp.layer !== 'f' && [...set].some(x => x !== dp && x.layer === 'f' && x.recT)) return;
-    const q = new URLSearchParams({ src: dp.src, t: Math.round(seg.t + (S.skew || 0)), end: Math.round(seg.end + (S.skew || 0)), ly: dp.layer === 'q' ? 'q' : 'f', mt: dp.mt || 'video/webm' });
+    const q = new URLSearchParams({ src: dp.src, t: Math.round(seg.t + (S.skew || 0)), end: Math.round(seg.end + (S.skew || 0)), ly: dp.layer === 'q' ? 'q' : 'f', mt: seg.mt || dp.mt || 'video/webm' });
     fetch('/dvr/up?' + q, { method: 'PUT', headers: { 'X-DVR-Tok': this.tok }, body: seg.blob }).then(r => { if (r.status === 403) this.rec = false; }).catch(() => {});
   }
 };
@@ -4978,7 +4978,7 @@ const SEGS = {
   mt(src) { for (const dp of DVR.regs.get(src) || []) if (dp.mt) return dp.mt; return 'video/webm;codecs=vp8,opus'; },
   collect(src, from, to) {
     const out = [];
-    for (const dp of DVR.regs.get(src) || []) for (const s of dp.segs || []) if (s.end > from && s.t < to && s.blob) out.push({ t: s.t, end: s.end, mt: dp.mt, loc: 1, ly: dp.layer, get: () => s.blob.arrayBuffer() });
+    for (const dp of DVR.regs.get(src) || []) for (const s of dp.segs || []) if (s.end > from && s.t < to && s.blob) out.push({ t: s.t, end: s.end, mt: s.mt || dp.mt, loc: 1, ly: dp.layer, get: () => s.blob.arrayBuffer() });
     const sk = S.skew || 0;
     if (/^[tc]:/.test(src)) for (const e of DVR.list(src)) { const t = e.t - sk, end = e.end - sk; if (end > from && t < to) out.push({ t, end, mt: e.mt, ly: e.ly, get: () => DVR.fetch(e) }); }
     out.sort((a, b) => a.t - b.t || (b.loc || 0) - (a.loc || 0) || (a.ly === 'q') - (b.ly === 'q'));
@@ -5061,10 +5061,14 @@ class DelayPlayer {
     this.mt = mt; this.started = Date.now();
     const seg = () => {
       if (this.dead) return;
-      const rec = new MediaRecorder(this.conn.ms, { mimeType: mt, videoBitsPerSecond: 3500000 });
-      const parts = [], t0 = Date.now();
+      // le format suit les pistes du moment : le son du jeu peut arriver après l'image (avant, l'enregistreur
+      // gardait « vidéo seule », refusait de démarrer une fois le son arrivé → « chargement de l'image » sans fin)
+      const m2 = this.mime() || this.mt; this.mt = m2;
+      let rec; try { rec = new MediaRecorder(this.conn.ms, { mimeType: m2, videoBitsPerSecond: 3500000 }); } catch (e) { try { rec = new MediaRecorder(this.conn.ms); } catch (e2) { return; } }
+      const parts = [], t0 = Date.now(), rmt = rec.mimeType || m2;
       rec.ondataavailable = e => { if (e.data && e.data.size) parts.push(e.data); };
-      rec.onstop = () => { if (parts.length) { const sg = { t: t0, end: Date.now(), blob: new Blob(parts, { type: mt }) }; this.segs.push(sg); DVR.upload(this, sg); } this.trim(); };
+      rec.onstop = () => { if (parts.length) { const sg = { t: t0, end: Date.now(), blob: new Blob(parts, { type: rmt }), mt: rmt }; this.segs.push(sg); DVR.upload(this, sg); } this.trim(); };
+      rec.onerror = () => { try { rec.state !== 'inactive' && rec.stop(); } catch (e) {} };
       try { rec.start(); } catch (e) { return; }
       const old = this.rec; this.rec = rec;
       if (old && old.state !== 'inactive') try { old.stop(); } catch (e) {}
@@ -5128,7 +5132,7 @@ class DelayPlayer {
     if (this.dead || this.busy || this.delay <= 0) return;
     const due = Date.now() - this.delay * 1000;
     // lecteur à (re)créer : format du morceau à lire maintenant (le mien, ou celui du différé partagé)
-    if (!this.ms) { const x0 = this.pick(due) || this.pool().find(y => y.r); const mt = x0 ? (x0.s ? this.mt : x0.r ? x0.r.mt : this.mt) : this.mt; if (mt) this.initMse(mt || 'video/webm;codecs=vp8'); }
+    if (!this.ms) { const x0 = this.pick(due) || this.pool().find(y => y.r); const mt = x0 ? (x0.s ? (x0.s.mt || this.mt) : x0.r ? x0.r.mt : this.mt) : this.mt; if (mt) this.initMse(mt || 'video/webm;codecs=vp8'); }
     if (!this.sb) { if (this.ms && Date.now() - this.mseT > 6000) this.resetMse('ouverture'); return; }
     // rien d'affiché alors que des images existent pour cet instant : on relance le lecteur
     if (!this.appended && this.pool().some(y => y.t <= due && y.end > due)) { if (!this.stuckT) this.stuckT = Date.now(); else if (Date.now() - this.stuckT > 8000) { this.resetMse('bloqué'); return; } } else this.stuckT = 0;
@@ -5140,7 +5144,7 @@ class DelayPlayer {
     try {
       const buf = x.s ? await (x.s.blob || x.s).arrayBuffer() : await DVR.fetch(x.r);
       const first = this.pos == null, b0 = this.sb.buffered.length ? this.sb.buffered.end(this.sb.buffered.length - 1) : 0;
-      const want = x.s ? this.mt : x.r.mt; if (want && want !== this.sbType && this.sb.changeType) { this.sb.changeType(DelayPlayer.ct(want)); this.sbType = want; }
+      const want = x.s ? (x.s.mt || this.mt) : x.r.mt; if (want && want !== this.sbType && this.sb.changeType) { this.sb.changeType(DelayPlayer.ct(want)); this.sbType = want; }
       await new Promise((res, rej) => { this.sb.addEventListener('updateend', res, { once: true }); this.sb.addEventListener('error', rej, { once: true }); this.sb.appendBuffer(buf); });
       this.pos = x.end; this.appended = true;
       // première image : on se place au bon endroit du morceau (même instant pour tout le monde)
